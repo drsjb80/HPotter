@@ -52,3 +52,40 @@ class TestMain(unittest.TestCase):
             self.assertEqual(mock_listen_thread.return_value.start.call_count, 2)
         finally:
             os.remove(fname)
+
+
+class TestShutdown(unittest.TestCase):
+    def _make_hp(self, order):
+        # One parent mock records every call, so the test can check the order
+        # of shutdown, join and close across all the objects.
+        hp = HP()
+        hp.database = order.database
+        for name in ('listen1', 'listen2'):
+            listen_thread = getattr(order, name)
+            listen_thread.is_alive.return_value = True
+            hp.listen_threads.append(listen_thread)
+        return hp
+
+    def test_database_closes_after_listen_threads_join(self):
+        # Connection handlers write to the database until their listen
+        # thread's executor has finished, which join() waits for.
+        order = Mock()
+        hp = self._make_hp(order)
+
+        hp.shutdown()
+
+        names = [call[0] for call in order.mock_calls]
+        close_at = names.index('database.close')
+        self.assertLess(names.index('listen1.join'), close_at)
+        self.assertLess(names.index('listen2.join'), close_at)
+        self.assertEqual(close_at, len(names) - 1)
+
+    def test_database_closes_even_if_shutdown_fails(self):
+        order = Mock()
+        hp = self._make_hp(order)
+        order.listen1.shutdown.side_effect = RuntimeError('boom')
+
+        with self.assertRaises(RuntimeError):
+            hp.shutdown()
+
+        order.database.close.assert_called_once()
