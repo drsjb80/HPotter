@@ -44,4 +44,16 @@
 * Clean up large modules, improve organization.
 
 
+## Container cleanup (September 10, 2026)
+
+Hundreds of orphaned containers had piled up. The handlers now close their
+Docker clients in `finally`, remove containers with `remove(force=True)`, and
+log cleanup failures at WARNING. See commits 47bc5c3, 58dce27 and f3a7409.
+
+### Suggestions given
+* Pass `auto_remove=True` when starting containers as a safety net.
+* Run a periodic job that removes orphaned containers. By hand, HPotter's
+  ssh/telnet containers (they run `sleep infinity`) can be cleared with:
+  `docker ps -a --filter "command=sleep infinity" -q | xargs docker rm -f`
+
 > Keep this document alongside the project for quick reference and future enhancements.
