@@ -1,11 +1,92 @@
 import socket
 import ssl
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from cryptography.x509.oid import ExtensionOID
 
 from src.listen_thread import ListenThread
+
+
+class DummySource:
+    def __init__(self):
+        self.timeout = None
+        self.closed = False
+
+    def settimeout(self, t):
+        self.timeout = t
+
+    def close(self):
+        self.closed = True
+
+
+class DummySocket:
+    """Listening socket that accepts one connection, then asks the listen
+    thread to shut down and times out so run() returns."""
+
+    def __init__(self, listen_thread):
+        self.listen_thread = listen_thread
+        self.accept_calls = 0
+        self.timeout = None
+        self.bound = None
+        self.opts = []
+
+    def setsockopt(self, a, b, c):
+        self.opts.append((a, b, c))
+
+    def settimeout(self, t):
+        self.timeout = t
+
+    def bind(self, addr):
+        self.bound = addr
+
+    def listen(self):
+        pass
+
+    def accept(self):
+        self.accept_calls += 1
+        if self.accept_calls == 1:
+            return DummySource(), ('9.9.9.9', 9999)
+        self.listen_thread.shutdown_requested = True
+        raise TimeoutError
+
+    def close(self):
+        pass
+
+
+class DummyExecutor:
+    """Records submissions instead of running them."""
+
+    def __init__(self, max_workers=None):
+        self.submitted = []
+
+    def submit(self, fn, *args, **kwargs):
+        self.submitted.append((fn, args, kwargs))
+        f = Mock()
+        f.running.return_value = False
+        f.done.return_value = False
+        return f
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        pass
+
+
+def run_one_connection(listen_thread):
+    """Run the accept loop for one connection with a fake socket and a fake
+    executor; return the executor so tests can run what was submitted."""
+    executors = []
+
+    def make_executor(max_workers=None):
+        executors.append(DummyExecutor(max_workers))
+        return executors[-1]
+
+    with patch('src.listen_thread.socket.socket', lambda *a, **k: DummySocket(listen_thread)), \
+         patch('src.listen_thread.ThreadPoolExecutor', make_executor):
+        listen_thread.run()
+    return executors[0]
 
 
 class TestListenThread(unittest.TestCase):
@@ -48,18 +129,19 @@ class TestListenThread(unittest.TestCase):
         from src import listen_thread
 
         # disable geoip reader and patch Connections to simple namespace
-        listen_thread.READER = False
         saved = {}
 
         class DummyConn:
             def __init__(self, **kwargs):
                 saved.update(kwargs)
-        listen_thread.tables.Connections = DummyConn
 
         db = Mock()
         lt = ListenThread({'listen_port': 1111, 'container': 'foo'}, db)
-        lt._save_connection(('2.2.2.2', 4242))
-        db.write.assert_called_once()
+        with patch.object(listen_thread, 'READER', False), \
+             patch.object(listen_thread.tables, 'Connections', DummyConn):
+            row = lt._save_connection(('2.2.2.2', 4242))
+        db.write.assert_called_once_with(row)
+        self.assertIsInstance(row, DummyConn)
         # ensure required fields are preserved
         self.assertEqual(saved['source_address'], '2.2.2.2')
         self.assertEqual(saved['source_port'], 4242)
@@ -101,83 +183,55 @@ class TestListenThread(unittest.TestCase):
         lt_mod.socket.socket = orig_socket
 
     def test_run_submits_handler_and_honours_shutdown(self):
-        # simulate a single accept, then a timeout causing exit
-        import src.listen_thread as lt_mod
-
-        class DummySource:
-            def __init__(self):
-                self.timeout = None
-
-            def settimeout(self, t):
-                self.timeout = t
-
-            def close(self):
-                pass
-
-        class DummySocket:
-            def __init__(self):
-                self.accept_calls = 0
-                self.timeout = None
-                self.bound = None
-                self.opts = []
-
-            def setsockopt(self, a, b, c):
-                self.opts.append((a, b, c))
-
-            def settimeout(self, t):
-                self.timeout = t
-
-            def bind(self, addr):
-                self.bound = addr
-
-            def listen(self):
-                pass
-
-            def accept(self):
-                self.accept_calls += 1
-                if self.accept_calls == 1:
-                    return DummySource(), ('9.9.9.9', 9999)
-                raise TimeoutError
-
-            def close(self):
-                pass
-
-        class DummyExecutor:
-            def __init__(self, max_workers=None):
-                self.submitted = []
-
-            def submit(self, fn, *args, **kwargs):
-                self.submitted.append((fn, args, kwargs))
-                f = Mock()
-                f.running.return_value = False
-                f.done.return_value = False
-                return f
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                pass
-        orig_socket = lt_mod.socket.socket
-        orig_executor = lt_mod.ThreadPoolExecutor
-        lt_mod.socket.socket = lambda *a, **k: DummySocket()
-        lt_mod.ThreadPoolExecutor = DummyExecutor
-
-        db = Mock()
-        # force shutdown_requested true after first connection to break loop
-        lt = ListenThread({'listen_port': 4444, 'container': 'qux'}, db)
-
-        def make_shutdown(addr):
-            lt.shutdown_requested = True
-        lt._save_connection = make_shutdown
-        lt.run()
-        # verify executor got one submission
+        lt = ListenThread({'listen_port': 4444, 'container': 'qux'}, Mock())
+        lt._save_connection = Mock()
+        run_one_connection(lt)
         self.assertEqual(len(lt.container_list), 1)
         fut, _ = lt.container_list[0]
         self.assertFalse(fut.running())
 
-        lt_mod.socket.socket = orig_socket
-        lt_mod.ThreadPoolExecutor = orig_executor
+    def test_accept_loop_does_not_look_up_or_save_the_connection(self):
+        # The geolocation, Tor and VPN lookups (and the database write) can
+        # be slow, so they must run on a pool thread, not the accept thread.
+        lt = ListenThread({'listen_port': 4444, 'container': 'qux'}, Mock())
+        lt._save_connection = Mock()
+
+        executor = run_one_connection(lt)
+
+        lt._save_connection.assert_not_called()
+        self.assertEqual(len(executor.submitted), 1)
+
+    def test_pool_thread_saves_connection_then_runs_handler(self):
+        lt = ListenThread({'listen_port': 4444, 'container': 'qux'}, Mock())
+        row = Mock()
+        lt._save_connection = Mock(return_value=row)
+        executor = run_one_connection(lt)
+
+        fn, args, kwargs = executor.submitted[0]
+        handler = args[0]
+        handler.run = Mock()
+        fn(*args, **kwargs)
+
+        lt._save_connection.assert_called_once_with(('9.9.9.9', 9999))
+        # Each handler gets its own row, so concurrent connections can't
+        # see each other's.
+        self.assertIs(handler.connection, row)
+        handler.run.assert_called_once()
+
+    def test_failed_save_closes_socket_and_skips_handler(self):
+        lt = ListenThread({'listen_port': 4444, 'container': 'qux'}, Mock())
+        lt._save_connection = Mock(side_effect=RuntimeError('db down'))
+        executor = run_one_connection(lt)
+
+        fn, args, kwargs = executor.submitted[0]
+        handler = args[0]
+        handler.run = Mock()
+        with patch('src.listen_thread.active_connections') as active:
+            fn(*args, **kwargs)
+
+        handler.run.assert_not_called()
+        self.assertTrue(handler.source.closed)
+        active.dec.assert_called_once()
 
     def test_shutdown_method_calls_container_shutdown(self):
         lt = ListenThread({'listen_port': 5555, 'container': 'z'}, Mock())

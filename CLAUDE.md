@@ -84,11 +84,14 @@ The threading model is the core of the design. Follow one connection through:
    socket on `listen_port`, accepts in a loop with a 5s timeout so it can
    notice `shutdown_requested`. Per accepted connection it: optionally wraps
    the socket in TLS (`_gen_cert` builds a hardened self-signed cert via the
-   `cryptography` lib, or loads `cert_file`/`key_file`), writes a
-   `Connections` row (with geolocation and Tor/VPN flags), picks a handler by
-   the listener's `type` key, and submits the handler's `run` to a
-   `ThreadPoolExecutor`. `container_list` tracks (future, handler) pairs and
-   is pruned and used for shutdown.
+   `cryptography` lib, or loads `cert_file`/`key_file`), picks a handler by
+   the listener's `type` key, and submits `_handle_connection` to a
+   `ThreadPoolExecutor`. On the pool thread, `_handle_connection` does the
+   slow work (geolocation, Tor/VPN lookups, writing the `Connections` row),
+   gives the handler its own row, and calls the handler's `run`. Keep slow
+   work off the accept thread: it delays every connection on that port.
+   `container_list` tracks (future, handler) pairs and is pruned and used
+   for shutdown.
 
 4. **Handlers** — plain classes, NOT Threads; their `run` is submitted to the
    executor. Each creates its own Docker client and closes it in `finally`,

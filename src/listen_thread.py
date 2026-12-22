@@ -99,7 +99,6 @@ class ListenThread(threading.Thread):
         TLS: Whether TLS/SSL is enabled
         context: SSL context for TLS connections
         container_list: List of spawned container threads and futures
-        connection: Current connection being handled
         listen_address: Address to bind to
         listen_port: Port to listen on
     """
@@ -116,7 +115,6 @@ class ListenThread(threading.Thread):
         self.TLS = self.container.get('TLS', False)
         self.context = None
         self.container_list = []
-        self.connection = None
         self.listen_address = self.container.get('listen_address', '')
         self.listen_port = self.container['listen_port']
 
@@ -212,10 +210,16 @@ class ListenThread(threading.Thread):
                 self.context.load_cert_chain(certfile=cert_path, keyfile=key_path)
 
     def _save_connection(self, address):
-        """Save connection information to the database
+        """Save connection information to the database.
+
+        Runs on a pool thread, not the accept thread: the geolocation, Tor
+        and VPN lookups and the database write can all be slow.
 
         Args:
             address: Tuple of (ip_address, port) for the connecting client
+
+        Returns:
+            The saved Connections row, for the handler to link its data to
         """
         if READER:
             logger.debug(f'Looking up geolocation for {address[0]}')
@@ -241,7 +245,7 @@ class ListenThread(threading.Thread):
         is_tor = is_tor_exit(str(address[0]))
         is_vpn_ip = is_vpn(str(address[0]))
 
-        self.connection = tables.Connections(
+        connection = tables.Connections(
             destination_address=destination_address,
             destination_port=destination_port,
             source_address=address[0],
@@ -256,7 +260,8 @@ class ListenThread(threading.Thread):
             is_vpn=is_vpn_ip
         )
 
-        self.database.write(self.connection)
+        self.database.write(connection)
+        return connection
 
     def _create_listen_socket(self):
         """Create and configure the listening socket.
@@ -296,9 +301,6 @@ class ListenThread(threading.Thread):
                     if self.TLS:
                         source = self.context.wrap_socket(source, server_side=True)
 
-                    self._save_connection(address)
-                    connections_started_total.inc()
-                    active_connections.inc()
 
                 except TimeoutError:
                     # Check for shutdown request on timeout
@@ -322,7 +324,9 @@ class ListenThread(threading.Thread):
                         source.close()
                     continue
 
-                # Create and submit container handler to handle connection
+                # Create the handler here, so shutdown() can reach it, but
+                # leave the slow lookups and the save to the pool thread.
+                # Its row is filled in there, by _handle_connection.
                 if self.container.get('type') == 'ssh':
                     if not _SSH_AVAILABLE:
                         logger.error('SSH type requested but paramiko is unavailable')
@@ -330,36 +334,46 @@ class ListenThread(threading.Thread):
                         continue
                     thread = SSHContainer(
                         source,
-                        self.connection,
+                        None,
                         self.container,
                         self.database
                     )
                 elif self.container.get('type') == 'telnet':
                     thread = TelnetContainer(
                         source,
-                        self.connection,
+                        None,
                         self.container,
                         self.database
                     )
                 else:
                     thread = Container(
                         source,
-                        self.connection,
+                        None,
                         self.container,
                         self.database
                     )
-                # Container no longer subclasses Thread; submit its
-                # ``run`` method directly to the pool.
-                future = executor.submit(self._run_container_thread, thread)
+                connections_started_total.inc()
+                active_connections.inc()
+                future = executor.submit(self._handle_connection, thread, address)
                 self.container_list.append((future, thread))
                 self._prune_completed_containers()
 
         listen_threads_total.dec()
         listen_socket.close()
 
-    def _run_container_thread(self, thread):
+    def _handle_connection(self, handler, address):
+        """Runs on a pool thread: save the connection, then run its handler."""
         try:
-            thread.run()
+            # Each handler gets its own row; a shared attribute on this
+            # thread would be overwritten by concurrent connections.
+            handler.connection = self._save_connection(address)
+            handler.run()
+        except Exception as exc:
+            logger.warning('Error handling connection from %s: %s', address[0], exc)
+            try:
+                handler.source.close()
+            except Exception as close_err:
+                logger.debug('Error closing source socket: %s', close_err)
         finally:
             active_connections.dec()
 

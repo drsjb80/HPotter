@@ -29,16 +29,19 @@ class TestMetrics(unittest.TestCase):
         connections_started_total.inc()
         self.assertEqual(connections_started_total._value.get(), base_value + 1)
 
-    def test_run_container_thread_decrements_active_connections(self):
+    def test_handle_connection_decrements_active_connections(self):
         active_connections.set(1)
 
         lt = ListenThread({'listen_port': 9999, 'container': 'x'}, Mock())
+        lt._save_connection = Mock()
 
-        class DummyThread:
+        class DummyHandler:
+            source = Mock()
+
             def run(self):
                 raise RuntimeError('handler error')
 
-        with self.assertRaises(RuntimeError):
-            lt._run_container_thread(DummyThread())
+        # The error is logged rather than lost inside the executor's future.
+        lt._handle_connection(DummyHandler(), ('1.2.3.4', 5678))
 
         self.assertEqual(active_connections._value.get(), 0)
