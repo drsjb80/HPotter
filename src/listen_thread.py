@@ -295,12 +295,8 @@ class ListenThread(threading.Thread):
                 try:
                     source, address = listen_socket.accept()
 
+                    # Also bounds the TLS handshake done on the pool thread.
                     source.settimeout(self.container.get('socket_timeout', 10))
-
-                    # Wrap socket with TLS if enabled
-                    if self.TLS:
-                        source = self.context.wrap_socket(source, server_side=True)
-
 
                 except TimeoutError:
                     # Check for shutdown request on timeout
@@ -310,23 +306,15 @@ class ListenThread(threading.Thread):
                     continue
 
                 except Exception as exc:
-                    # If SSL handshake fails we want to know the version/cipher
-                    if isinstance(exc, ssl.SSLError):
-                        logger.info(
-                            "SSL accept error: %s version=%s reason=%s",
-                            exc, getattr(exc, 'version', None),
-                            getattr(exc, 'reason', None)
-                        )
-                    else:
-                        # Else, something seriously has gone wrong.
-                        logger.info(f'Error accepting connection: {exc}')
+                    # Something seriously has gone wrong.
+                    logger.info(f'Error accepting connection: {exc}')
                     if source:
                         source.close()
                     continue
 
                 # Create the handler here, so shutdown() can reach it, but
-                # leave the slow lookups and the save to the pool thread.
-                # Its row is filled in there, by _handle_connection.
+                # leave the TLS handshake, the slow lookups and the save to
+                # the pool thread, in _handle_connection.
                 if self.container.get('type') == 'ssh':
                     if not _SSH_AVAILABLE:
                         logger.error('SSH type requested but paramiko is unavailable')
@@ -352,7 +340,6 @@ class ListenThread(threading.Thread):
                         self.container,
                         self.database
                     )
-                connections_started_total.inc()
                 active_connections.inc()
                 future = executor.submit(self._handle_connection, thread, address)
                 self.container_list.append((future, thread))
@@ -361,9 +348,34 @@ class ListenThread(threading.Thread):
         listen_threads_total.dec()
         listen_socket.close()
 
-    def _handle_connection(self, handler, address):
-        """Runs on a pool thread: save the connection, then run its handler."""
+    def _tls_handshake(self, handler):
+        """Wrap the handler's socket in TLS; return False if the handshake fails.
+
+        Done on a pool thread: a client that stalls mid-handshake would
+        otherwise hold up every connection on this port.
+        """
         try:
+            handler.source = self.context.wrap_socket(handler.source, server_side=True)
+            return True
+        except ssl.SSLError as exc:
+            # We want to know the version/cipher of failed handshakes.
+            logger.info(
+                "SSL accept error: %s version=%s reason=%s",
+                exc, getattr(exc, 'version', None),
+                getattr(exc, 'reason', None)
+            )
+        except Exception as exc:
+            logger.info('TLS handshake failed: %s', exc)
+        handler.source.close()
+        return False
+
+    def _handle_connection(self, handler, address):
+        """Runs on a pool thread: TLS handshake, save the connection, then
+        run its handler."""
+        try:
+            if self.TLS and not self._tls_handshake(handler):
+                return
+            connections_started_total.inc()
             # Each handler gets its own row; a shared attribute on this
             # thread would be overwritten by concurrent connections.
             handler.connection = self._save_connection(address)

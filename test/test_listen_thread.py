@@ -233,6 +233,61 @@ class TestListenThread(unittest.TestCase):
         self.assertTrue(handler.source.closed)
         active.dec.assert_called_once()
 
+    def _tls_listen_thread(self):
+        lt = ListenThread({'listen_port': 4444, 'container': 'qux', 'TLS': True}, Mock())
+        # Skip generating a real 4096-bit key; the tests only need wrap_socket.
+        lt._gen_cert = Mock()
+        lt.context = Mock()
+        lt._save_connection = Mock()
+        return lt
+
+    def test_accept_loop_does_not_do_the_tls_handshake(self):
+        # A client that stalls mid-handshake must not hold up the port.
+        lt = self._tls_listen_thread()
+
+        executor = run_one_connection(lt)
+
+        lt.context.wrap_socket.assert_not_called()
+        self.assertEqual(len(executor.submitted), 1)
+
+    def test_pool_thread_does_handshake_before_save_and_run(self):
+        lt = self._tls_listen_thread()
+        order = []
+        wrapped = Mock()
+        lt.context.wrap_socket.side_effect = lambda sock, server_side: order.append('handshake') or wrapped
+        lt._save_connection.side_effect = lambda address: order.append('save')
+        executor = run_one_connection(lt)
+
+        fn, args, kwargs = executor.submitted[0]
+        handler = args[0]
+        raw_source = handler.source
+        handler.run = Mock(side_effect=lambda: order.append('run'))
+        fn(*args, **kwargs)
+
+        lt.context.wrap_socket.assert_called_once_with(raw_source, server_side=True)
+        self.assertIs(handler.source, wrapped)
+        self.assertEqual(['handshake', 'save', 'run'], order)
+
+    def test_failed_handshake_closes_socket_without_saving(self):
+        lt = self._tls_listen_thread()
+        lt.context.wrap_socket.side_effect = ssl.SSLError('bad handshake')
+        executor = run_one_connection(lt)
+
+        fn, args, kwargs = executor.submitted[0]
+        handler = args[0]
+        raw_source = handler.source
+        handler.run = Mock()
+        with patch('src.listen_thread.active_connections') as active, \
+             patch('src.listen_thread.connections_started_total') as started:
+            fn(*args, **kwargs)
+
+        self.assertTrue(raw_source.closed)
+        lt._save_connection.assert_not_called()
+        handler.run.assert_not_called()
+        # Failed handshakes were never counted as started connections.
+        started.inc.assert_not_called()
+        active.dec.assert_called_once()
+
     def test_shutdown_method_calls_container_shutdown(self):
         lt = ListenThread({'listen_port': 5555, 'container': 'z'}, Mock())
         dummy_future = Mock()

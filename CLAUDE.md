@@ -82,13 +82,13 @@ The threading model is the core of the design. Follow one connection through:
 
 3. **`src/listen_thread.py:ListenThread`** (a `threading.Thread`) — binds one
    socket on `listen_port`, accepts in a loop with a 5s timeout so it can
-   notice `shutdown_requested`. Per accepted connection it: optionally wraps
-   the socket in TLS (`_gen_cert` builds a hardened self-signed cert via the
-   `cryptography` lib, or loads `cert_file`/`key_file`), picks a handler by
-   the listener's `type` key, and submits `_handle_connection` to a
+   notice `shutdown_requested`. Per accepted connection it picks a handler by
+   the listener's `type` key and submits `_handle_connection` to a
    `ThreadPoolExecutor`. On the pool thread, `_handle_connection` does the
-   slow work (geolocation, Tor/VPN lookups, writing the `Connections` row),
-   gives the handler its own row, and calls the handler's `run`. Keep slow
+   slow work: the TLS handshake if `TLS` is set (`_gen_cert` builds a
+   hardened self-signed cert via the `cryptography` lib at startup, or loads
+   `cert_file`/`key_file`), geolocation, Tor/VPN lookups, and writing the
+   `Connections` row. It gives the handler its own row and calls its `run`. Keep slow
    work off the accept thread: it delays every connection on that port.
    `container_list` tracks (future, handler) pairs and is pruned and used
    for shutdown.
