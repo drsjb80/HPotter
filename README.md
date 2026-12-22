@@ -39,11 +39,30 @@ HTTP (80), SSH (22), and telnet (23). Point your local browser to
 http://127.0.0.1 and https://127.0.0.1. For HTTPS, you'll need to accept the
 risk (minimal in this case) and find one of the Easter Eggs.
 
-    .xsession-errors
+### Log growth on a Linux desktop
+
+HPotter starts a new Docker container for every connection. For listeners
+without a `type` (HTTP and HTTPS in the default `containers.yml`), each
+container gets its own virtual network interface. On a Linux Mint desktop,
+a message is logged every time a network interface is connected. That's
+fine for the occasional Wi-Fi or Ethernet change, but with an interface per
+connection, `~/.xsession-errors` grew until it filled the file system.
+
+The messages contain `Unknown network device type`. To discard them, create
+an rsyslog rule:
 
     sudo vi /etc/rsyslog.d/01-block-gjs.conf
+
+containing this line (the trailing `~` means "discard"):
+
     :msg, contains, "Unknown network device type" ~
+
+then restart rsyslog:
+
     sudo systemctl restart rsyslog
+
+Other desktops may log these interfaces too; if a log file grows quickly
+while HPotter runs, look for a similar message.
 
 ### Database Configuration
 
