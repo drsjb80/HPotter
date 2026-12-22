@@ -88,18 +88,22 @@ class HP:
             self._read_container_yaml(filename)
 
     def shutdown(self):
-        '''Shut all the listen threads down.'''
-        if self.database:
-            self.database.close()
+        '''Shut all the listen threads down, then close the database.'''
+        # Connection handlers keep writing to the database until each listen
+        # thread's executor has drained, which join() waits for. So the
+        # database must close last, and close even if a shutdown fails.
+        try:
+            for listen_thread in self.listen_threads:
+                logger.debug(listen_thread)
+                if listen_thread.is_alive():
+                    logger.info('Calling ListenThread.shutdown')
+                    listen_thread.shutdown()
 
-        for listen_thread in self.listen_threads:
-            logger.debug(listen_thread)
-            if listen_thread.is_alive():
-                logger.info('Calling ListenTread.shutdown')
-                listen_thread.shutdown()
-
-        for listen_thread in self.listen_threads:
-            listen_thread.join()
+            for listen_thread in self.listen_threads:
+                listen_thread.join()
+        finally:
+            if self.database:
+                self.database.close()
 
 
 def build_parser():

@@ -1,17 +1,26 @@
 """VPN/datacenter IP detection for HPotter.
 
-Identifies connections from known VPN and hosting providers by checking
-the source IP's ASN (Autonomous System Number) against a list of known
+Identifies connections from known VPN and hosting providers by looking up
+the source IP's ASN (Autonomous System Number) in MaxMind's free
+GeoLite2-ASN database and checking it against a list of known
 datacenter/VPN provider ASNs.
 
-Uses ip-api.com for ASN lookups with in-memory caching to minimize API calls.
+The lookup is local: no network call, no rate limit, and attacker IPs are
+not sent to a third party. Without the database file the check is off and
+every IP counts as non-VPN.
 """
 
-import threading
-
-import requests
+import os
 
 from src.logger import logger
+
+try:
+    import geoip2.database
+    import geoip2.errors
+except ImportError:
+    geoip2 = None
+
+DEFAULT_ASN_DATABASE = 'GeoLite2/GeoLite2-ASN.mmdb'
 
 DATACENTER_ASNS = {
     # AWS
@@ -48,35 +57,24 @@ DATACENTER_ASNS = {
 
 
 class VPNChecker:
-    """Manages VPN/datacenter IP detection via ASN lookup."""
+    """Looks up IPs in a GeoLite2-ASN database reader.
 
-    IPAPI_URL = 'https://ip-api.com/json/{ip}'
-    CACHE_MAX_SIZE = 10000
+    maxminddb readers are safe for concurrent reads, so one reader is
+    shared by every handler thread without a lock.
+    """
 
-    def __init__(self):
-        self.asn_cache = {}
-        self.lock = threading.Lock()
+    def __init__(self, reader):
+        self.reader = reader
 
     def _get_asn(self, ip_str):
-        """Fetch ASN for an IP address using ip-api.com.
-
-        Returns ASN as integer, or None if lookup fails.
-        """
+        """Return the IP's ASN as an integer, or None if it isn't known."""
         try:
-            response = requests.get(
-                self.IPAPI_URL.format(ip=ip_str),
-                timeout=5,
-                params={'fields': 'as'}
-            )
-            response.raise_for_status()
-            data = response.json()
-            if data.get('status') == 'success' and 'as' in data:
-                asn_str = data['as']
-                if asn_str.startswith('AS'):
-                    return int(asn_str[2:])
+            return self.reader.asn(ip_str).autonomous_system_number
+        except geoip2.errors.AddressNotFoundError:
             return None
-        except Exception as exc:
-            logger.debug(f'Failed to look up ASN for {ip_str}: {exc}')
+        except ValueError as exc:
+            # Not a valid IP address for this database.
+            logger.debug(f'ASN lookup failed for {ip_str}: {exc}')
             return None
 
     def is_vpn(self, ip_str):
@@ -88,16 +86,9 @@ class VPNChecker:
         Returns:
             True if the IP's ASN matches a known VPN/datacenter provider.
         """
-        with self.lock:
-            if ip_str in self.asn_cache:
-                asn = self.asn_cache[ip_str]
-            else:
-                asn = self._get_asn(ip_str)
-                if len(self.asn_cache) < self.CACHE_MAX_SIZE:
-                    self.asn_cache[ip_str] = asn
-
+        asn = self._get_asn(ip_str)
         if asn is None:
-            logger.debug(f'ASN lookup failed for {ip_str}, treating as non-VPN')
+            logger.debug(f'No ASN for {ip_str}, treating as non-VPN')
             return False
 
         is_datacenter = asn in DATACENTER_ASNS
@@ -108,22 +99,32 @@ class VPNChecker:
 _checker = None
 
 
-def init_vpn_checker():
-    """Initialize the global VPN checker instance."""
+def init_vpn_checker(database_path=DEFAULT_ASN_DATABASE):
+    """Open the GeoLite2-ASN database; return False if the check is off."""
     global _checker
-    try:
-        _checker = VPNChecker()
-        logger.info('VPN checker initialized')
-        return True
-    except Exception as exc:
-        logger.warning(f'VPN checker initialization failed: {exc}')
+    _checker = None
+
+    if geoip2 is None:
+        logger.info('geoip2 not installed; VPN check disabled')
         return False
+    if not os.path.exists(database_path):
+        logger.info(f'{database_path} not found; VPN check disabled')
+        return False
+
+    try:
+        _checker = VPNChecker(geoip2.database.Reader(database_path))
+    except Exception as exc:
+        logger.warning(f'Could not open {database_path}: {exc}; VPN check disabled')
+        return False
+
+    logger.info(f'VPN checker using {database_path}')
+    return True
 
 
 def is_vpn(ip_str):
     """Check if an IP is likely a VPN/datacenter IP.
 
-    Returns False gracefully if the VPN checker failed to initialize.
+    Returns False gracefully if the VPN checker is not initialized.
     """
     if _checker is None:
         return False

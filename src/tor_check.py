@@ -8,7 +8,7 @@ The list is fetched from: https://check.torproject.org/exit-addresses
 
 import ipaddress
 import threading
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import requests
 
@@ -50,7 +50,7 @@ class TorChecker:
 
             with self.lock:
                 self.exit_ips = exit_ips
-                self.last_fetch = datetime.now(timezone.utc)
+                self.last_fetch = datetime.now(UTC)
             logger.info(f'Loaded {len(exit_ips)} Tor exit nodes')
         except Exception as exc:
             logger.warning(f'Failed to fetch Tor exit list: {exc}')
@@ -60,7 +60,7 @@ class TorChecker:
         if self.last_fetch is None:
             return
 
-        age = datetime.now(timezone.utc) - self.last_fetch
+        age = datetime.now(UTC) - self.last_fetch
         if age > timedelta(seconds=self.CACHE_TTL_SECONDS):
             self._fetch_list()
 
