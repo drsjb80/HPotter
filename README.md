@@ -61,6 +61,25 @@ then restart rsyslog:
 
     sudo systemctl restart rsyslog
 
+An alternative that should stop the messages at their source, though it
+hasn't been tested with HPotter yet: tell NetworkManager to ignore Docker's
+virtual interfaces (their names start with `veth`). Create
+`/etc/NetworkManager/conf.d/99-docker-unmanaged.conf` containing:
+
+    [keyfile]
+    unmanaged-devices=interface-name:veth*
+
+then restart NetworkManager:
+
+    sudo systemctl restart NetworkManager
+
+While HPotter is handling an HTTP connection, `nmcli device status` should
+list its `veth` interface as `unmanaged`. This also applies to any other
+software that uses `veth` interfaces, such as other container tools. If
+another file in `/etc/NetworkManager/conf.d/` already sets
+`unmanaged-devices`, combine the two lists with `;` in one file, since a
+later setting replaces an earlier one.
+
 Other desktops may log these interfaces too; if a log file grows quickly
 while HPotter runs, look for a similar message.
 
