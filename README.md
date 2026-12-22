@@ -24,7 +24,11 @@ Prometheus metrics are exposed on port `8000` (`prometheus_client` is in `requir
 
 Recommended: allow python3 to run on privileged ports without sudo:
 
-    sudo setcap 'cap_net_bind_service=+ep' $(readlink /usr/bin/python3)
+    sudo setcap 'cap_net_bind_service=+ep' $(readlink -f /usr/bin/python3)
+
+If running a virtual environment:
+
+    sudo setcap 'cap_net_bind_service=+ep' $(readlink -f venv/bin/python3)
 
 To run the honeypot itself, do:
 
