@@ -121,8 +121,9 @@ The threading model is the core of the design. Follow one connection through:
 ### Supporting modules
 
 - **`src/database.py:Database`** — SQLAlchemy 2.0 engine and session management.
-  `write()` serializes ALL writes through a single `threading.Lock` (required
-  for SQLite under the multi-threaded model above). Reads DB config from
+  For SQLite, `write()` serializes all writes through one `threading.Lock`
+  (SQLite allows one writer at a time); `open()` drops the lock for
+  PostgreSQL, which handles concurrent writers itself. Reads DB config from
   environment variables (DB_TYPE, DB_HOST, etc.) or falls back to `config.yml`.
   Supports SQLite and PostgreSQL.
 - **`src/tables.py`** — SQLAlchemy ORM models: `Connections` (including

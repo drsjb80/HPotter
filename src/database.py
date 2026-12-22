@@ -1,6 +1,8 @@
 """Start and stop a connection to a database, creating one if necessary."""
 
+import contextlib
 import os
+import threading
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -17,6 +19,11 @@ class Database:
         self.config = config
         self.engine = None
         self.SessionLocal = None
+        # Many handler threads write at once, and SQLite allows only one
+        # writer at a time; serializing here avoids "database is locked".
+        # open() drops the lock for databases that handle concurrent
+        # writers themselves, such as PostgreSQL.
+        self._write_lock = threading.Lock()
 
     def _get_database_string(self):
         """Construct database connection string from environment variables or config.
@@ -51,18 +58,19 @@ class Database:
         return f'{database_type}://{database_user}{password_part}@{database_host}{port_part}{name_part}'
 
     def write(self, table):
-        """Write into the database."""
-        session = self.SessionLocal()
-        try:
-            logger.debug(f'Writing {table.__class__.__name__} to database')
-            session.add(table)
-            session.commit()
-            logger.info(f'Database write committed: {table.__class__.__name__}')
-        except Exception as e:
-            logger.error(f'Database write failed for {table.__class__.__name__}: {e}', exc_info=True)
-            raise
-        finally:
-            session.close()
+        """Write into the database; one thread at a time for SQLite."""
+        with self._write_lock:
+            session = self.SessionLocal()
+            try:
+                logger.debug(f'Writing {table.__class__.__name__} to database')
+                session.add(table)
+                session.commit()
+                logger.info(f'Database write committed: {table.__class__.__name__}')
+            except Exception as e:
+                logger.error(f'Database write failed for {table.__class__.__name__}: {e}', exc_info=True)
+                raise
+            finally:
+                session.close()
 
     def open(self):
         """Open the database connection and create database if it doesn't exist."""
@@ -79,6 +87,10 @@ class Database:
             else:
                 masked_string = db_string
             logger.info(f'Opening database connection: {masked_string}')
+
+            # Set before any listen thread starts, so no write can race it.
+            if not db_string.startswith('sqlite'):
+                self._write_lock = contextlib.nullcontext()
 
             self.engine = create_engine(db_string)
             self.SessionLocal = sessionmaker(bind=self.engine)
