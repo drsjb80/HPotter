@@ -63,9 +63,12 @@ python3 -m unittest discover -s test            # stdlib equivalent
 ```
 
 `prometheus_client` (metrics on port 8000, see `prometheus.yml`) and `geoip2`
-(source-IP geolocation, needs a `GeoLite2/GeoLite2-City.mmdb` file) are in
-`requirements.txt`, but the code degrades gracefully when either is missing;
-the metrics tests self-skip without `prometheus_client`.
+are in `requirements.txt`, but the code degrades gracefully when either is
+missing; the metrics tests self-skip without `prometheus_client`. `geoip2`
+reads two free MaxMind databases, which aren't in git (`*.mmdb` is ignored):
+`GeoLite2/GeoLite2-City.mmdb` (geolocation) and `GeoLite2/GeoLite2-ASN.mmdb`
+(the VPN check). Each feature is off without its file, and the real-database
+VPN test self-skips without the ASN file.
 
 ## Architecture: the connection lifecycle
 
@@ -134,10 +137,11 @@ The threading model is the core of the design. Follow one connection through:
   the lowercased class name.
 - **`src/tor_check.py`** — fetches the Tor Project's exit-node list at
   startup and refreshes it hourly; `is_tor_exit(ip)` checks against it.
-- **`src/vpn_check.py`** — `is_vpn(ip)` looks up the IP's ASN on ip-api.com
-  (cached in memory) and checks it against a hard-coded set of hosting/VPN
-  provider ASNs. Both checkers make network calls on the accept path and
-  return false if they fail.
+- **`src/vpn_check.py`** — `is_vpn(ip)` looks up the IP's ASN in the local
+  `GeoLite2/GeoLite2-ASN.mmdb` and checks it against a hard-coded set of
+  hosting/VPN provider ASNs. No network call; without the file the check is
+  off. Don't send attacker IPs to online lookup services. Both checkers
+  return false when they can't tell.
 - **`src/lazy_init.py:lazy_init`** — decorator on several `__init__` methods
   that auto-assigns constructor args to `self.<argname>`. If you read an
   `__init__` and don't see `self.foo = foo`, this decorator is why `self.foo`
