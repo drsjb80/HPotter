@@ -64,12 +64,24 @@ shot of how the might look for you.
 
 ![Port Fowarding](/IMG_2928.PNG)
 
-### GeoIP
-If you want to capture geoip information, you'll need to:
+### GeoIP and VPN detection
+HPotter can record where each connection comes from and whether it comes
+from a known VPN or hosting provider. Both use free MaxMind GeoLite2
+databases, looked up locally, so attacker IPs aren't sent to any online
+service. `geoip2` is already in `requirements.txt`.
 
-    pip install geoip2
+Sign up for a free MaxMind account at
+https://dev.maxmind.com/geoip/geolite2-free-geolocation-data/ and download
+these two databases in `.mmdb` format into the `GeoLite2/` folder:
 
-and download `GeoLite2-City.mmdb` from https://dev.maxmind.com/geoip/geolite2-free-geolocation-data/
+* `GeoLite2/GeoLite2-City.mmdb`: city, country, latitude and longitude
+* `GeoLite2/GeoLite2-ASN.mmdb`: the network (ASN) each IP belongs to, used
+  to set `is_vpn`
+
+Each feature is off if its file is missing; the log says so at startup.
+The files aren't in git (`*.mmdb` is ignored). MaxMind updates them weekly,
+so download them again now and then, or use MaxMind's `geoipupdate` tool with
+`EditionIDs GeoLite2-City GeoLite2-ASN`.
 
 ### containers.yml
 A list of one or more of the following.
