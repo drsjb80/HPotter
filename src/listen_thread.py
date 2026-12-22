@@ -235,7 +235,7 @@ class ListenThread(threading.Thread):
             country = city = latitude = longitude = None
 
         # Create connection record (with or without destination info)
-        if 'save_destination' in self.container:
+        if self.container.get('save_destination', False):
             destination_address = self.listen_address
             destination_port = self.listen_port
         else:

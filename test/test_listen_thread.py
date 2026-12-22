@@ -147,6 +147,31 @@ class TestListenThread(unittest.TestCase):
         self.assertEqual(saved['source_port'], 4242)
         self.assertEqual(saved['container'], 'foo')
 
+    def _saved_destination(self, extra_config):
+        from src import listen_thread
+        saved = {}
+
+        class DummyConn:
+            def __init__(self, **kwargs):
+                saved.update(kwargs)
+
+        config = {'listen_port': 1111, 'listen_address': '10.0.0.5', 'container': 'foo'}
+        config.update(extra_config)
+        lt = ListenThread(config, Mock())
+        with patch.object(listen_thread, 'READER', False), \
+             patch.object(listen_thread.tables, 'Connections', DummyConn):
+            lt._save_connection(('2.2.2.2', 4242))
+        return saved['destination_address'], saved['destination_port']
+
+    def test_save_destination_true_records_destination(self):
+        self.assertEqual(('10.0.0.5', 1111), self._saved_destination({'save_destination': True}))
+
+    def test_save_destination_false_does_not_record_destination(self):
+        self.assertEqual((None, None), self._saved_destination({'save_destination': False}))
+
+    def test_save_destination_absent_does_not_record_destination(self):
+        self.assertEqual((None, None), self._saved_destination({}))
+
     def test_create_listen_socket_sets_options(self):
         # patch socket.socket to inspect operations
         import src.listen_thread as lt_mod

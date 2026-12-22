@@ -103,7 +103,7 @@ One YAML document per listener, separated by `---`. Each can have:
   a session may go without input; otherwise, the longest a session may last.
 * `request_save`, save what the attacker sends, default: true.
 * `response_save`, save what the container sends back, default: false.
-* `save_destination`, if present, also record the listening address and port.
+* `save_destination`, also record the listening address and port, default: false.
 * `threads`, how many connections this listener handles at once, default:
   Python's `ThreadPoolExecutor` default.
 * `container_options`, a dict of options passed to `docker-py`'s [containers.run()](https://docker-py.readthedocs.io/en/stable/containers.html) method.
