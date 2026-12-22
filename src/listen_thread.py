@@ -14,7 +14,7 @@ import sys
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -185,8 +185,8 @@ class ListenThread(threading.Thread):
                 .issuer_name(issuer)
                 .public_key(private_key.public_key())
                 .serial_number(serial)
-                .not_valid_before(datetime.now(timezone.utc))
-                .not_valid_after(datetime.now(timezone.utc) + timedelta(days=365))
+                .not_valid_before(datetime.now(UTC))
+                .not_valid_after(datetime.now(UTC) + timedelta(days=365))
                 .add_extension(san, critical=False)
                 .sign(private_key, hashes.SHA256())
             )
