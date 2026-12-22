@@ -8,16 +8,20 @@ HPotter is a honeypot. It listens on configured ports, and for each incoming
 connection it spins up a throwaway Docker container running a real service
 (httpd, telnet, etc.), then proxies bytes between the attacker and that
 container while logging connection metadata and (optionally) the traffic to a
-database. Each connection gets its own fresh container, which is stopped and
-removed when the connection ends.
+database. Each connection gets its own fresh container, which is removed when
+the connection ends. SSH and telnet are handled by HPotter itself: it accepts
+any login, records the credentials, and then gives the attacker a shell in a
+network-isolated container.
 
 ## Commands
 
-The project uses a checked-in virtualenv at `venv/`. Activate it first:
+Create and activate a virtualenv at `venv/` (it's in `.gitignore`), then
+install the dependencies. The Docker daemon must be running.
 
 ```bash
+python3 -m venv venv
 source venv/bin/activate
-pip install -r requirements.txt     # core deps; Docker daemon must be running
+pip install -r requirements.txt
 ```
 
 Run the honeypot (reads `config.yml` and `containers.yml` by default):
@@ -26,7 +30,7 @@ Run the honeypot (reads `config.yml` and `containers.yml` by default):
 # SQLite (default, uses config.yml)
 sudo python3 -m src
 
-# PostgreSQL (via environment variables)
+# PostgreSQL (via environment variables; see .env.example)
 export DB_TYPE=postgresql
 export DB_HOST=your-postgres-host.rds.amazonaws.com
 export DB_NAME=hpotter
@@ -36,7 +40,7 @@ sudo python3 -m src
 
 # or, after `setcap cap_net_bind_service` on the python binary, without sudo:
 python3 -m src
-# override config sources (both flags are append-style, repeatable):
+# add config sources (both flags are append-style, repeatable):
 python3 -m src --config config.yml --container containers.yml --loglevel debug
 ```
 
@@ -46,23 +50,22 @@ Database configuration uses environment variables with `config.yml` as fallback:
 - `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT` — PostgreSQL credentials
 
 Tests are plain `unittest.TestCase` classes under `test/`, runnable with
-either `pytest` (preferred) or the stdlib runner:
+either `pytest` (preferred) or the stdlib runner. CI (`.github/workflows/ci.yml`)
+runs `ruff check src/ test/` and then `pytest`; do the same before calling a
+change done.
 
 ```bash
+ruff check src/ test/                           # lint (config in ruff.toml)
 python3 -m pytest                               # all tests
 python3 -m pytest test/test_listen_thread.py    # one module
-python3 -m pytest test/test_listen_thread.py -k test_remote_ip_check  # one test
+python3 -m pytest test/test_listen_thread.py -k test_context_hardened  # one test
 python3 -m unittest discover -s test            # stdlib equivalent
 ```
 
-The metrics tests self-skip when `prometheus_client` is not installed (it's an
-optional dependency). Everything else should pass; `geoip2` (listed in
-`requirements.txt`) must be installed or `test_listen_thread.py` fails to
-import.
-
-Optional extras: `prometheus_client` (metrics on port 8000, see
-`prometheus.yml`) and `geoip2` + a `GeoLite2/GeoLite2-City.mmdb` file (source
-IP geolocation). Both degrade gracefully to disabled when absent.
+`prometheus_client` (metrics on port 8000, see `prometheus.yml`) and `geoip2`
+(source-IP geolocation, needs a `GeoLite2/GeoLite2-City.mmdb` file) are in
+`requirements.txt`, but the code degrades gracefully when either is missing;
+the metrics tests self-skip without `prometheus_client`.
 
 ## Architecture: the connection lifecycle
 
@@ -72,34 +75,48 @@ The threading model is the core of the design. Follow one connection through:
    calls `startup()`, then blocks on a `threading.Event` until SIGINT/SIGTERM
    (`GracefulKiller` sets the event), then `shutdown()`.
 
-2. **`HP.startup`** — loads `config.yml` (single YAML doc, DB settings),
-   opens the `Database`, optionally starts the Prometheus HTTP server, then
-   for each YAML doc in `containers.yml` (multi-doc via `safe_load_all`)
-   creates and `.start()`s a `ListenThread`.
+2. **`HP.startup`** — starts the Tor and VPN checkers, loads `config.yml`
+   (single YAML doc, DB settings), opens the `Database`, optionally starts the
+   Prometheus HTTP server, then for each YAML doc in `containers.yml`
+   (multi-doc via `safe_load_all`) creates and `.start()`s a `ListenThread`.
 
 3. **`src/listen_thread.py:ListenThread`** (a `threading.Thread`) — binds one
    socket on `listen_port`, accepts in a loop with a 5s timeout so it can
    notice `shutdown_requested`. Per accepted connection it: optionally wraps
    the socket in TLS (`_gen_cert` builds a hardened self-signed cert via the
-   `cryptography` lib at startup), writes a `Connections` row (with geolocation
-   if available), and submits a `ContainerThread.run` to a
-   `ThreadPoolExecutor`. `container_list` tracks (future, thread) pairs and is
-   pruned/used for shutdown.
+   `cryptography` lib, or loads `cert_file`/`key_file`), writes a
+   `Connections` row (with geolocation and Tor/VPN flags), picks a handler by
+   the listener's `type` key, and submits the handler's `run` to a
+   `ThreadPoolExecutor`. `container_list` tracks (future, handler) pairs and
+   is pruned and used for shutdown.
 
-4. **`src/container_thread.py:ContainerThread`** — a plain class (NOT a Thread;
-   its `run` is submitted to the executor). It launches a Docker container via
-   `docker.from_env()`, discovers the container's bridge IP/port, retries the
-   socket connection up to ~10×, then starts two `OneWayThread`s and joins
-   them. Cleans up the container (stop + remove) and all sockets in `finally`.
+4. **Handlers** — plain classes, NOT Threads; their `run` is submitted to the
+   executor. Each creates its own Docker client and closes it in `finally`,
+   and removes its container with `remove(force=True)`.
+   - **`src/container.py:Container`** (no `type`, e.g. httpd) — runs the
+     image with `container_options`, finds the container's bridge IP and its
+     single exposed port, tries to connect up to 9 times (2s apart), then
+     starts two `OneWayThread`s and joins them.
+   - **`src/ssh_container.py:SSHContainer`** (`type: ssh`) — a paramiko SSH
+     server on the attacker's socket that accepts every password, saving each
+     attempt as a `Credentials` row. It bridges the session channel to a shell
+     in a container started with `sleep infinity` and `network_mode='none'`.
+     Needs `paramiko`; without it, `type: ssh` connections are refused.
+   - **`src/telnet_container.py:TelnetContainer`** (`type: telnet`) — sends
+     its own `login:`/`Password:` prompts (stripping telnet IAC bytes), saves
+     the `Credentials`, then bridges the socket to `docker exec` of the
+     `shell` key (default `/bin/bash`) in a `sleep infinity`,
+     `network_mode='none'` container. It saves `Data` rows itself.
 
-5. **`src/one_way_thread.py:OneWayThread`** (a `threading.Thread`) — proxies
-   bytes in ONE direction. Two are created per connection: `request`
-   (client→container) and `response` (container→client). Each enforces
-   configurable limits: `{direction}_length` (max bytes), `{direction}_commands`
-   (max delimiter-separated commands), `socket_timeout`. The `response` thread
-   takes a `remote_ip` and refuses to write if the destination peer doesn't
-   match (anti-redirection check). Traffic is saved to the `Data` table only
-   when `{direction}_save` is set.
+5. **`src/one_way_thread.py:OneWayThread`** (a `threading.Thread`, used by
+   `Container` only) — proxies bytes in ONE direction. Two are created per
+   connection: `request` (client→container) and `response`
+   (container→client). Each stops at `{direction}_length` bytes (default
+   4096), `{direction}_commands` delimiter-separated commands (default 10), or
+   when `socket_timeout` seconds have passed since it started; it polls its
+   sockets with a 1s timeout so it can notice `shutdown()`. Traffic is saved
+   to the `Data` table when `{direction}_save` is true; `ListenThread`
+   defaults `request_save` to true and `response_save` to false.
 
 ### Supporting modules
 
@@ -108,8 +125,15 @@ The threading model is the core of the design. Follow one connection through:
   for SQLite under the multi-threaded model above). Reads DB config from
   environment variables (DB_TYPE, DB_HOST, etc.) or falls back to `config.yml`.
   Supports SQLite and PostgreSQL.
-- **`src/tables.py`** — SQLAlchemy ORM models: `Connections`, `Credentials`,
-  `Data`. Table names are auto-derived as the lowercased class name.
+- **`src/tables.py`** — SQLAlchemy ORM models: `Connections` (including
+  `is_tor`/`is_vpn`), `Credentials`, `Data`. Table names are auto-derived as
+  the lowercased class name.
+- **`src/tor_check.py`** — fetches the Tor Project's exit-node list at
+  startup and refreshes it hourly; `is_tor_exit(ip)` checks against it.
+- **`src/vpn_check.py`** — `is_vpn(ip)` looks up the IP's ASN on ip-api.com
+  (cached in memory) and checks it against a hard-coded set of hosting/VPN
+  provider ASNs. Both checkers make network calls on the accept path and
+  return false if they fail.
 - **`src/lazy_init.py:lazy_init`** — decorator on several `__init__` methods
   that auto-assigns constructor args to `self.<argname>`. If you read an
   `__init__` and don't see `self.foo = foo`, this decorator is why `self.foo`
@@ -124,14 +148,18 @@ The threading model is the core of the design. Follow one connection through:
 - **`config.yml`** — global settings, primarily the `database:` block. Loaded
   as a single document.
 - **`containers.yml`** — one YAML document PER listener. Keys include
-  `container` (Docker image), `listen_port`, `listen_address`, `TLS`,
-  `request_save`/`response_save`, `socket_timeout`, the `*_length`/`*_commands`/
-  `*_delimiters` limits, `threads` (executor pool size), and `arguments` (an
-  `ast.literal_eval` string of kwargs passed to Docker). A `serial:` key, if
-  present, is auto-incremented and rewritten on startup. See `README.md` for
-  the full key list.
-- **`telnet-debian/`** — Dockerfile for a one-shot Debian telnet target image
-  used as a honeypot container.
+  `container` (Docker image), `listen_port`, `listen_address`, `type`
+  (`ssh`, `telnet`, or absent), `TLS` (plus optional `cert_file`/`key_file`),
+  `request_save`/`response_save`, `save_destination`, `socket_timeout`, the
+  `*_length`/`*_commands`/`*_delimiters` limits, `threads` (executor pool
+  size), `shell` (telnet only), and `container_options` (a dict of kwargs
+  passed to Docker's `containers.run`). A `serial:` key, if present, is
+  auto-incremented and rewritten on startup and used as the TLS
+  certificate's serial number.
+- **`monitor_containers.sh`** — watches container counts while the honeypot
+  runs; `TESTING_GUIDE.md` describes the long-running cleanup test.
+- **`HPotter_Grafana_Dashboard.json`**, **`prometheus.yml`** — the Grafana
+  dashboard and Prometheus scrape config for the metrics.
 
 ## Conventions specific to this repo
 
