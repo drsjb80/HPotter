@@ -1,4 +1,4 @@
-cryptography>=50.0.2
+cryptography>=51.0.1
 SQLAlchemy>=2.1.10,<3.0.0
 SQLAlchemy-Utils>=0.43.0
 cffi>=2.1.1
